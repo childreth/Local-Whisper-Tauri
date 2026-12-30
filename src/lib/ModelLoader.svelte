@@ -4,24 +4,30 @@
   import { downloadModel, onModelProgress } from './tauri-bridge.js';
 
   let unlisten = null;
+  let failed = false;
 
-  onMount(async () => {
+  async function load() {
+    failed = false;
+    lastError.set(null);
+    modelProgress.set(null);
     try {
-      unlisten = await onModelProgress((payload) => modelProgress.set(payload));
+      if (!unlisten) unlisten = await onModelProgress((payload) => modelProgress.set(payload));
       await downloadModel();
       modelProgress.set(null);
       appState.set('idle');
     } catch (e) {
       lastError.set({ kind: 'model-load', message: String(e) });
-      appState.set('error');
+      failed = true;
     }
-  });
+  }
+
+  onMount(load);
 
   onDestroy(() => {
     if (unlisten) unlisten();
   });
 
-  $: pct = $modelProgress
+  $: pct = $modelProgress?.total
     ? Math.round(($modelProgress.downloaded / $modelProgress.total) * 100)
     : 0;
   $: mb = $modelProgress
@@ -29,19 +35,22 @@
     : '0.0';
   $: totalMb = $modelProgress
     ? ($modelProgress.total / (1024 * 1024)).toFixed(0)
-    : '~150';
+    : '…';
 </script>
 
 <div class="container">
-  <h2>📥 Setting things up</h2>
-  <p class="hint">
-    Downloading the Whisper small.en model (~150&nbsp;MB) so transcription can run locally.
-    This happens once.
-  </p>
-  <div class="bar">
-    <div class="fill" style="width: {pct}%"></div>
-  </div>
-  <p class="status">{mb} / {totalMb} MB · {pct}%</p>
+  <h2>Preparing Whisper</h2>
+  {#if failed}
+    <button on:click={load}>Retry model setup</button>
+  {:else if $modelProgress && pct < 100}
+    <p class="hint">Downloading the speech model for local transcription.</p>
+    <div class="bar">
+      <div class="fill" style:width={pct + '%'}></div>
+    </div>
+    <p class="status">{mb} MB{#if $modelProgress.total} / {totalMb} MB · {pct}%{/if}</p>
+  {:else}
+    <p class="status">Loading the speech model…</p>
+  {/if}
 </div>
 
 <style>

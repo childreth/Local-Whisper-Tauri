@@ -1,7 +1,5 @@
 <script>
-  import { onMount } from 'svelte';
-  import { appState, lastError } from './lib/stores.js';
-  import { getModelStatus } from './lib/tauri-bridge.js';
+  import { appState } from './lib/stores.js';
   import ModelLoader from './lib/ModelLoader.svelte';
   import Transcriber from './lib/Transcriber.svelte';
   import ErrorBanner from './lib/ErrorBanner.svelte';
@@ -9,16 +7,6 @@
   import ModelPicker from './lib/ModelPicker.svelte';
   import HotkeySettings from './lib/HotkeySettings.svelte';
   import Preferences from './lib/Preferences.svelte';
-
-  onMount(async () => {
-    try {
-      const status = await getModelStatus();
-      appState.set(status === 'ready' ? 'idle' : 'loading-model');
-    } catch (e) {
-      lastError.set({ kind: 'init', message: String(e) });
-      appState.set('error');
-    }
-  });
 </script>
 
 <main>
