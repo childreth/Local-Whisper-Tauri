@@ -16,7 +16,7 @@ use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 pub use error::TranscribeError;
 use whisper::WhisperEngine;
 
-/// App-wide shared state. The WhisperEngine holds an Arc<WhisperContext> so it's
+/// App-wide shared state. The WhisperEngine shares its workspace so it's
 /// cheap to clone for spawn_blocking work.
 pub struct AppState {
     whisper: Mutex<Option<WhisperEngine>>,
@@ -66,7 +66,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             transcribe,
-            get_model_status,
             download_model,
             paste_text,
             set_indicator_visible,
@@ -111,15 +110,6 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // If the model is already downloaded, load it in the background so
-            // the first transcribe call doesn't pay the cold-start cost.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = try_preload(handle).await {
-                    eprintln!("model preload skipped: {e}");
-                }
-            });
-
             // Load user settings and apply the stored hotkey, falling back to
             // the default if the saved string no longer parses.
             let saved = settings::load(app.handle());
@@ -144,49 +134,13 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-async fn try_preload(handle: AppHandle) -> Result<(), TranscribeError> {
-    let id = {
-        let state = handle.state::<AppState>();
-        let id = state.active_model.lock().unwrap().clone();
-        id
-    };
-    let path = model::model_path(&handle, &id)?;
-    if !path.exists() {
-        return Ok(());
-    }
-    let engine = tokio::task::spawn_blocking(move || WhisperEngine::load(&path))
-        .await
-        .map_err(|e| TranscribeError::Other(format!("join: {e}")))??;
-    let state = handle.state::<AppState>();
-    *state.whisper.lock().unwrap() = Some(engine);
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_model_status(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<&'static str, TranscribeError> {
-    if state.whisper.lock().unwrap().is_some() {
-        return Ok("ready");
-    }
-    let id = state.active_model.lock().unwrap().clone();
-    let path = model::model_path(&app, &id)?;
-    Ok(if path.exists() { "ready" } else { "missing" })
-}
-
 #[tauri::command]
 async fn download_model(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), TranscribeError> {
     let id = state.active_model.lock().unwrap().clone();
-    let path = model::ensure_model(app.clone(), id).await?;
-    let engine = tokio::task::spawn_blocking(move || WhisperEngine::load(&path))
-        .await
-        .map_err(|e| TranscribeError::Other(format!("join: {e}")))??;
-    *state.whisper.lock().unwrap() = Some(engine);
-    Ok(())
+    set_active_model(app, state, id).await
 }
 
 #[derive(serde::Serialize)]
@@ -235,9 +189,7 @@ async fn set_active_model(
         }
     }
 
-    // Drop the currently loaded engine before loading a new one to free memory.
-    *state.whisper.lock().unwrap() = None;
-
+    // Keep the working model available if downloading or loading fails.
     let path = model::ensure_model(app.clone(), id.clone()).await?;
     let engine = tokio::task::spawn_blocking(move || WhisperEngine::load(&path))
         .await
@@ -267,13 +219,13 @@ async fn transcribe(
         ));
     }
 
-    // Grab the WhisperContext (Arc) while holding the lock briefly.
-    let ctx = {
+    // Clone the model handle while holding the lock briefly.
+    let engine = {
         let guard = state.whisper.lock().unwrap();
         let engine = guard
             .as_ref()
             .ok_or(TranscribeError::ModelNotLoaded)?;
-        engine.context()
+        engine.clone()
     };
 
     // Clone the raw bytes to move them into the static spawn_blocking context.
@@ -290,7 +242,7 @@ async fn transcribe(
         if pcm_owned.as_ptr().align_offset(std::mem::align_of::<f32>()) == 0 {
             let ptr = pcm_owned.as_ptr() as *const f32;
             let slice = unsafe { std::slice::from_raw_parts(ptr, n) };
-            whisper::run_inference(&ctx, slice)
+            whisper::run_inference(&engine, slice)
         } else {
             // Fallback for unaligned memory: we must copy and reconstruct the floats
             let mut samples = Vec::with_capacity(n);
@@ -298,7 +250,7 @@ async fn transcribe(
                 let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 samples.push(s);
             }
-            whisper::run_inference(&ctx, &samples)
+            whisper::run_inference(&engine, &samples)
         }
     })
     .await

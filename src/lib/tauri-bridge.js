@@ -2,22 +2,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 /**
- * Send Int16 PCM (16kHz mono) to the Rust backend for transcription.
- * @param {Uint8Array} pcm - little-endian Int16 byte stream
+ * Send Float32 PCM (16kHz mono) to the Rust backend for transcription.
+ * @param {Uint8Array} pcm - little-endian Float32 byte stream
  * @returns {Promise<string>} transcript text
  */
 export async function transcribe(pcm) {
   // Direct binary IPC to avoid JSON serialization overhead (JSON.stringify mapping).
   // The Rust backend expects a raw Request and reads the body directly.
   return await invoke('transcribe', pcm);
-}
-
-/**
- * Ask the backend whether the whisper model is ready, missing, or downloading.
- * @returns {Promise<'missing' | 'downloading' | 'ready'>}
- */
-export async function getModelStatus() {
-  return await invoke('get_model_status');
 }
 
 /**

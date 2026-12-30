@@ -4,6 +4,7 @@
   import { transcribe, onHotkey, pasteText, setIndicatorVisible } from './tauri-bridge.js';
   import { emit } from '@tauri-apps/api/event';
   import { downsample, sumOfSquares } from './audio-utils.js';
+  import { createRecorder, serialQueue } from './recording.js';
   import RecordButton from './RecordButton.svelte';
   import LevelMeter from './LevelMeter.svelte';
   import TranscriptView from './TranscriptView.svelte';
@@ -88,70 +89,77 @@
       sourceNode.connect(workletNode);
       // No connection to destination — we don't want to play back the mic.
 
+      if (destroyed) return teardown();
       pipelineReady = true;
     })();
 
     try {
       await pipelineInitPromise;
+    } catch (error) {
+      await teardown();
+      throw error;
     } finally {
       pipelineInitPromise = null;
     }
   }
 
-  async function startRecording() {
-    try {
-      // Self-heal pipeline if macOS sleep killed the stream or suspended the context
-      if (pipelineReady) {
-        const track = mediaStream?.getAudioTracks()[0];
-        if (!track || track.readyState === 'ended') {
-          console.warn('Audio track ended (likely from sleep), re-initializing...');
-          await teardown();
-        } else if (audioCtx && audioCtx.state === 'suspended') {
-          try { await audioCtx.resume(); } catch (e) { console.warn('resume failed', e); }
-        }
+  async function prepare() {
+    // Self-heal pipeline if macOS sleep killed the stream or suspended the context
+    if (pipelineReady) {
+      const track = mediaStream?.getAudioTracks()[0];
+      if (!track || track.readyState === 'ended') {
+        console.warn('Audio track ended (likely from sleep), re-initializing...');
+        await teardown();
+      } else if (audioCtx && audioCtx.state === 'suspended') {
+        await audioCtx.resume();
       }
+    }
 
-      if (!pipelineReady) {
-        // First time, or permission was previously denied, or we just tore down a dead stream.
-        await initPipeline();
-      }
-
-      // Seed the utterance with the pre-roll so words spoken at the moment
-      // the hotkey fired are captured.
-      frames = preRoll.slice();
-      frameSamples = preRollSamples;
-      // Recompute speech/silence accounting from the pre-roll so the silence
-      // timer starts in the right state.
-      silentSamples = 0;
-      speechSamples = 0;
-      utteranceSquareSum = 0;
-      for (const f of frames) {
-        const energy = sumOfSquares(f);
-        utteranceSquareSum += energy;
-        if (energy < silenceThresholdSq * f.length) {
-          silentSamples += f.length;
-        } else {
-          silentSamples = 0;
-          speechSamples += f.length;
-        }
-      }
-      preRoll = [];
-      preRollSamples = 0;
-
-      appState.set('recording');
-      if (pasteOnComplete) {
-        try { await setIndicatorVisible(true); } catch {}
-      }
-    } catch (e) {
-      const message =
-        e.name === 'NotAllowedError'
-          ? 'Microphone permission denied. Open System Settings → Privacy & Security → Microphone and enable Local Whisper.'
-          : String(e?.message || e);
-      lastError.set({ kind: 'mic-permission', message });
-      appState.set('error');
-      await teardown();
+    if (!pipelineReady) {
+      // First time, or permission was previously denied, or we just tore down a dead stream.
+      await initPipeline();
     }
   }
+
+  function begin(hotkey) {
+    pasteOnComplete = hotkey;
+    // Seed the utterance with the pre-roll so words spoken at the moment
+    // the hotkey fired are captured.
+    frames = preRoll;
+    frameSamples = preRollSamples;
+    // Recompute speech/silence accounting from the pre-roll so the silence
+    // timer starts in the right state.
+    silentSamples = 0;
+    speechSamples = 0;
+    utteranceSquareSum = 0;
+    for (const f of frames) {
+      const energy = sumOfSquares(f);
+      utteranceSquareSum += energy;
+      if (energy < silenceThresholdSq * f.length) {
+        silentSamples += f.length;
+      } else {
+        silentSamples = 0;
+        speechSamples += f.length;
+      }
+    }
+    preRoll = [];
+    preRollSamples = 0;
+
+    appState.set('recording');
+    if (hotkey) setIndicatorVisible(true).catch(() => {});
+  }
+
+  function fail(e) {
+    const message =
+      e.name === 'NotAllowedError'
+        ? 'Microphone permission denied. Open System Settings → Privacy & Security → Microphone and enable Local Whisper.'
+        : String(e?.message || e);
+    lastError.set({ kind: 'mic-permission', message });
+    appState.set('error');
+    teardown();
+  }
+
+  const recorder = createRecorder({ prepare, begin, finish: stopRecording, fail });
 
   async function stopRecording() {
     // Flush any in-progress utterance that meets the minimum length.
@@ -182,14 +190,13 @@
       mediaStream.getTracks().forEach((t) => t.stop());
       mediaStream = null;
     }
-    if (audioCtx) {
-      try {
-        await audioCtx.close();
-      } catch {}
-      audioCtx = null;
-    }
     preRoll = [];
     preRollSamples = 0;
+    const context = audioCtx;
+    audioCtx = null;
+    if (context) {
+      try { await context.close(); } catch {}
+    }
   }
 
   function resetUtterance() {
@@ -270,7 +277,8 @@
     }
   }
 
-  let transcriptionQueue = Promise.resolve();
+  const enqueueInference = serialQueue();
+  const enqueuePaste = serialQueue();
 
   function flushUtterance() {
     // Check overall energy *before* allocating the Float32Array.
@@ -294,51 +302,38 @@
     transcript.update((segs) => [...segs, { id, text: '…', pending: true }]);
 
     const shouldPaste = pasteOnComplete;
-    
-    // Serialize requests so whisper.cpp only processes one utterance at a time.
-    // Concurrent evaluation thrashes the CPU and causes massive memory spikes.
-    transcriptionQueue = transcriptionQueue.then(() => {
-      return transcribe(pcm)
-        .then(async (text) => {
-          const clean = (text || '').trim();
-          // Optimization: Replace O(N) array map with targeted index update.
-          // For long transcription sessions, mapping over the entire array for every
-          // utterance creates unnecessary object allocations and GC pressure.
-          transcript.update((segs) => {
-            const idx = segs.findIndex((s) => s.id === id);
-            if (idx === -1) return segs;
-            const updated = [...segs];
-            updated[idx] = { ...updated[idx], text: clean || '(silence)', pending: false };
-            return updated;
-          });
-          if (shouldPaste && clean) {
-            try {
-              await pasteText(clean);
-            } catch (e) {
-              lastError.set({ kind: 'paste', message: String(e) });
-            }
-          }
-        })
-        .catch((e) => {
-          transcript.update((segs) => {
-            const idx = segs.findIndex((s) => s.id === id);
-            if (idx === -1) return segs;
-            const updated = [...segs];
-            updated[idx] = { ...updated[idx], text: '⚠️ transcription failed', pending: false };
-            return updated;
-          });
-          lastError.set({ kind: 'transcribe', message: String(e) });
+
+    enqueueInference(() => transcribe(pcm)).then((text) => {
+      const clean = (text || '').trim();
+      completeSegment(id, clean || '(silence)');
+      if (shouldPaste && clean) {
+        enqueuePaste(() => pasteText(clean)).catch((e) => {
+          lastError.set({ kind: 'paste', message: String(e) });
         });
+      }
+    }).catch((e) => {
+      completeSegment(id, '⚠️ transcription failed');
+      lastError.set({ kind: 'transcribe', message: String(e) });
+    });
+  }
+
+  function completeSegment(id, text) {
+    transcript.update((segments) => {
+      // IDs are consecutive until Clear removes the entire transcript.
+      const index = id - segments[0]?.id;
+      if (segments[index]?.id !== id) return segments;
+      const updated = segments.slice();
+      updated[index] = { id, text, pending: false };
+      return updated;
     });
   }
 
   function toggleRecording() {
-    if ($appState === 'recording') stopRecording();
-    else if ($appState === 'idle' || $appState === 'error') startRecording();
+    recorder.toggle();
   }
 
   function handleKeydown(e) {
-    if (e.code !== 'Space') return;
+    if (e.code !== 'Space' || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
     // Optimization: Prevent the OS auto-repeat feature from rapidly triggering
     // toggleRecording() and flooding the backend with empty Whisper tasks.
     if (e.repeat) return;
@@ -348,22 +343,17 @@
     toggleRecording();
   }
 
+  let destroyed = false;
   let unlistenHotkey = null;
 
   onMount(async () => {
     window.addEventListener('keydown', handleKeydown);
     // Hold-to-record via global hotkey (⌃⌥Space).
-    unlistenHotkey = await onHotkey({
-      onDown: () => {
-        if ($appState === 'idle' || $appState === 'error') {
-          pasteOnComplete = true;
-          startRecording();
-        }
-      },
-      onUp: () => {
-        if ($appState === 'recording') stopRecording();
-      },
-    });
+    unlistenHotkey = await onHotkey(recorder);
+    if (destroyed) {
+      unlistenHotkey();
+      return;
+    }
 
     // Warm the mic pipeline now so the first hotkey press doesn't pay the
     // CoreAudio cold-start cost (~200-500 ms). The macOS mic indicator will
@@ -380,6 +370,9 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    recorder.cancel();
+    if (pasteOnComplete) setIndicatorVisible(false).catch(() => {});
     window.removeEventListener('keydown', handleKeydown);
     if (unlistenHotkey) unlistenHotkey();
     teardown();

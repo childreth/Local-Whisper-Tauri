@@ -1,8 +1,32 @@
 # Local Whisper 🎙️
 
-Personal exploration project building a desktop speech-to-text app that runs entirely on your own machine. No cloud, no accounts, no audio uploads. Press record, talk, get text and the audio never leaves your computer.
+Local Whisper turns speech into text on your iPhone or Mac. Once the models and language packs are installed, you can record and transcribe offline. The two apps in this repository share the whisper.cpp inference engine and support different recording workflows.
 
-Built with Tauri v2 (Rust + native webview), Svelte (vanilla JavaScript), and [whisper.cpp](https://github.com/ggerganov/whisper.cpp) via the [`whisper-rs`](https://github.com/tazz4843/whisper-rs) Rust bindings.
+| What you want to do | Where to start |
+| --- | --- |
+| Dictate into the app at your cursor on macOS | [Tauri desktop setup](#desktop-setup) · Hold Control–Option–Space, speak, then release to paste. |
+| Record inside the desktop window | Open Tauri and use the Record button or Space. The transcript stays in the window. |
+| Keep searchable notes, translate a recording or hear it read aloud | [Native iPhone and Mac app](Native/README.md) · Open the Xcode project and select your iPhone or My Mac. |
+| Try streaming speech with 85 selectable voices | [Optional native MLX build](Native/Experiments/README.md) · Each language requires its own model. |
+
+[Change log](CHANGELOG.md) · [Roadmap](ROADMAP.md)
+
+## How the native app works and why
+
+The native app shares [Swift code](Native/Shared) between iPhone and Apple silicon Mac. SwiftUI handles the screens, AVFoundation captures speech, and SwiftData keeps the text searchable across launches. The iPhone uses four bottom tabs. The Mac has a recording window with History and Settings sheets.
+
+1. **Capture speech.** [MicrophoneBuffer](Native/Shared/MicrophoneBuffer.swift) converts the microphone’s native format to 16 kHz mono samples in memory. This gives Whisper consistent input across devices.
+2. **Show words while you talk.** [LiveTranscript](Native/Shared/LiveTranscript.swift) commits completed phrases at pauses. It revisits the latest phrase so a word can change as more context arrives. Stop finishes the remaining audio. [Whisper](Native/Shared/Whisper.swift) supports CPU, Metal and optional Core ML so you can compare performance on your own hardware.
+3. **Save the original first.** [Note](Native/Shared/Note.swift) keeps the transcript, optional cleanup and translations together. If a language download fails, you can retry from the saved text. Changing an English note’s target language reuses an existing translation or generates one from the original.
+4. **Read the result aloud.** [Voice & Playback](Native/Shared/TranslationTools.swift) routes the displayed language to Apple, Pocket or optional Phonon speech. [Phonon](Native/Shared/Phonon.swift) starts after enough audio is buffered and generation is keeping up. This reduces the wait while protecting against gaps on slower devices.
+
+### What carries over to desktop?
+
+In-app speech-to-text, live previews, model selection, cleanup, translation, local history and spoken playback already share an implementation across the native targets. The Tauri app also handles system-wide dictation. Its shortcut listener, floating meter and paste-at-cursor workflow live in the desktop code. A native Mac version of those controls could use the existing recorder and send the final text to the focused app.
+
+## Tauri desktop app
+
+The remaining sections cover the Tauri app. It uses Tauri v2, Svelte, Rust and [whisper.cpp](https://github.com/ggml-org/whisper.cpp) through [whisper-rs](https://github.com/tazz4843/whisper-rs).
 
 ## Why local STT? 🤔
 
@@ -30,15 +54,15 @@ Local Whisper does the entire job on-device. Audio is captured by the browser en
 
 There are two halves to the app: a Svelte frontend that handles the UI and microphone capture, and a Rust backend that runs the actual speech model. They talk to each other over Tauri's IPC bridge.
 
-**1. Mic capture (frontend).** When you hit Record, the app asks the browser for microphone access via `getUserMedia` and pipes the audio into a Web Audio `AudioContext`. An `AudioWorkletNode` runs in a separate audio thread and emits raw 32-bit float PCM frames to the main thread.
+**1. Mic capture (frontend).** Once the model is ready, the app requests microphone access. The mic stays active while idle and keeps roughly 500 ms of audio in memory to catch the first word. Recording includes this pre-roll. The macOS microphone indicator stays on while the pipeline is active.
 
-**2. Voice activity detection (frontend).** Each incoming frame is measured for RMS amplitude. When the RMS stays below a threshold for ~800 ms, the accumulated audio is considered an "utterance" and flushed downstream. This is a deliberately simple silence-based VAD — it's not as sophisticated as a neural VAD like Silero, but it's good enough for dictation-style use and costs zero CPU.
+**2. Voice activity detection (frontend).** Each incoming frame is measured for RMS amplitude. When the RMS stays below a threshold for ~800 ms, the accumulated audio is considered an "utterance" and flushed downstream. This is a deliberately simple silence-based VAD — it's not as sophisticated as a neural VAD like Silero, but it's good enough for dictation-style use and keeps processing lightweight.
 
-**3. Format conversion (frontend).** The browser captures at its native rate (usually 48 kHz). Whisper wants 16 kHz mono int16, so the frontend downsamples and packs the floats into a little-endian Int16 byte stream before sending it across the IPC bridge.
+**3. Format conversion (frontend).** The frontend downsamples to 16 kHz mono and sends Float32 samples as raw bytes over Tauri IPC.
 
-**4. Inference (backend).** On startup, Rust loads the Whisper model file into a `WhisperContext` and holds it in shared state for the lifetime of the app. When a transcribe request comes in, the Int16 bytes are decoded back to float samples, then handed to `whisper-rs` on a blocking thread (`tokio::task::spawn_blocking`) so the async runtime doesn't stall. The output text is concatenated from all returned segments and sent back to the UI.
+**4. Inference (backend).** Rust loads the model and creates one reusable Whisper state before enabling recording. A blocking worker processes one utterance at a time with prior text context disabled. The workspace stays in memory between utterances.
 
-**5. Display (frontend).** While inference runs, the UI shows a "…" placeholder for the pending segment. When the result returns, the placeholder is replaced with the transcribed text. Multiple utterances can be in flight at once — each is matched by id, so order is preserved.
+**5. Display (frontend).** Each utterance gets a pending placeholder. Results replace placeholders in order. Clipboard operations have their own queue so the next transcription can run during paste and clipboard restoration.
 
 **6. Paste into focused app (backend).** When recording was triggered by the global hotkey, the finished transcript also goes through `arboard` (clipboard) and a `CGEventPost` synthetic ⌘V keystroke. The Local Whisper window never takes focus — the user's previously focused app stays frontmost, so the paste lands at the cursor. The original clipboard contents are saved and restored ~200 ms after the paste. We use `CGEventPost` directly instead of `enigo` because enigo's macOS keycode lookup calls Text Services Manager APIs that crash if invoked off the main thread.
 
@@ -49,7 +73,7 @@ There are two halves to the app: a Svelte frontend that handles the UI and micro
   ↓ getUserMedia → AudioContext → AudioWorklet
   ↓ raw Float32 PCM frames (native rate, usually 48 kHz)
   ↓ amplitude VAD: flush after ~800 ms below threshold
-  ↓ downsample to 16 kHz, pack Float32 → Int16
+  ↓ downsample to 16 kHz, retain Float32
   ↓ invoke('transcribe', { pcm })
 [Tauri Rust backend]
   ↓ WhisperContext held in tauri::State (loaded once at startup)
@@ -101,7 +125,7 @@ Both `base.en` and `small.en` are available via the in-app model picker — swit
 
 ### Real-world memory footprint
 
-Measured in macOS Activity Monitor with `small.en` loaded and actively transcribing: **~520 MB total** for the entire app (model + native webview + Rust runtime + everything).
+An earlier build measured in macOS Activity Monitor with `small.en` loaded and actively transcribing: **~520 MB total** for the entire app (model + native webview + Rust runtime + everything).
 
 For comparison, the same model running through `transformers.js` in a browser-based app would typically land at **700 MB - 1 GB**, for two reasons:
 
@@ -109,6 +133,8 @@ For comparison, the same model running through `transformers.js` in a browser-ba
 2. **No JS-side ML runtime.** ONNX Runtime Web is ~30 MB of WASM plus runtime structures. `whisper.cpp` is just a C++ blob the Rust process loads directly — no separate runtime, no WASM JIT, no GC pressure.
 
 This is the main reason the in-process `whisper-rs` approach was chosen over a browser-based ML runtime: roughly half the memory at the same accuracy.
+
+The current build retains the inference workspace between recordings. Switching models temporarily holds both models in memory so a failed switch leaves the previous model usable.
 
 ### Going smaller
 
@@ -131,7 +157,7 @@ This section matters because the headline feature is "nothing leaves your machin
 
 If you fork this app and want to confirm: search the entire Rust source for `reqwest::` and `http`, and the JavaScript source for `fetch(`, `XMLHttpRequest`, and `WebSocket`. The only network call you'll find is in `src-tauri/src/model.rs`, calling Hugging Face.
 
-## Setup ⚙️
+## Desktop setup
 
 ```bash
 # Prerequisites
@@ -144,9 +170,9 @@ npm install
 npm run tauri dev
 ```
 
-First launch takes 1-3 minutes to compile whisper-rs (subsequent builds are incremental and fast). The first time you hit Record, macOS will prompt for microphone access — say yes, or fix it later in System Settings → Privacy & Security → Microphone.
+First launch takes 1-3 minutes to compile whisper-rs (subsequent builds are incremental and fast). Once the first model is ready, macOS will prompt for microphone access — say yes, or fix it later in System Settings → Privacy & Security → Microphone.
 
-On first transcription request, the app downloads `ggml-small.en.bin` (~466 MB) from Hugging Face. The model picker can pull `base.en` (~142 MB) on demand. Cached models are reused indefinitely.
+On first launch, the app downloads `ggml-small.en.bin` (~466 MB) from Hugging Face. The model picker can pull `base.en` (~142 MB) on demand. Cached models are reused indefinitely.
 
 ### macOS permissions required for hotkey + paste
 
@@ -156,6 +182,16 @@ For the global ⌃⌥Space hotkey to fire and the paste to land in other apps, m
 2. **Accessibility** — required for both the global shortcut listener and the synthetic ⌘V keystroke. macOS does **not** prompt for this. Open **System Settings → Privacy & Security → Accessibility**, click `+`, and add either the `Local Whisper.app` bundle (release build) or the `local-whisper` dev binary (in `src-tauri/target/debug/`). Toggle it on.
 
 If you grant Accessibility, then later rebuild from clean, you may need to remove and re-add the binary — macOS keys accessibility approval to the binary's signature.
+
+## Tests
+
+Run `npm test` for audio resampling, recording controls, and queue behavior. The optional Rust integration test needs a local model and two different spoken phrases in raw 16 kHz mono signed little-endian 16-bit PCM.
+
+```sh
+WHISPER_MODEL=/path/to/ggml-small.en.bin \
+WHISPER_PCM_A=/path/to/first.pcm WHISPER_PCM_B=/path/to/second.pcm \
+cargo test --manifest-path src-tauri/Cargo.toml --lib independent_utterances -- --ignored
+```
 
 ## Project layout 🗂️
 
@@ -172,7 +208,7 @@ Local Whisper (Tauri)/
 │       ├── PasteTester.svelte    ← debug: paste a string with a 3s countdown
 │       ├── RecordButton, LevelMeter, TranscriptView, ModelLoader, ErrorBanner
 │       ├── stores.js             ← appState, transcript, micLevel, modelProgress, lastError
-│       ├── audio-utils.js        ← downsample + Int16 packing + RMS
+│       ├── audio-utils.js        ← downsample + RMS
 │       └── tauri-bridge.js       ← invoke wrappers + event helpers
 └── src-tauri/
     ├── Cargo.toml, tauri.conf.json (declares main + indicator windows), Info.plist, build.rs
@@ -223,8 +259,8 @@ All tunables live in source — Vite hot-reloads the frontend; `cargo` rebuilds 
 
 | Flag | Suggested | What it does |
 |---|---|---|
-| `set_no_context(true)` | recommended | Disables carrying decoder state between calls. Reduces "made up" text on isolated short clips. |
-| `set_suppress_blank(true)` | recommended | Suppresses hallucinated tokens at the start of segments. |
+| `set_no_context(true)` | enabled | Disables carrying decoder state between calls. Reduces "made up" text on isolated short clips. |
+| `set_suppress_blank(true)` | enabled | Suppresses hallucinated tokens at the start of segments. |
 | `set_no_speech_thold(0.6)` | optional | Stronger threshold for "this segment is silence" — drops more dead-air segments. |
 
 ### Model registry (`src-tauri/src/model.rs`)
@@ -269,7 +305,7 @@ All tunables live in source — Vite hot-reloads the frontend; `cargo` rebuilds 
 
 ## Known limitations ⚠️
 
-- **Whisper hallucinations on silence.** Whisper has a well-documented tendency to invent plausible-sounding text when fed near-silence or static. The recommended `set_no_context` / `set_suppress_blank` flags above mitigate but don't eliminate this. Look for invented "thank you for watching" / "subscribe" phrases — those are training-set ghosts.
+- **Whisper hallucinations on silence.** Whisper has a well-documented tendency to invent plausible-sounding text when fed near-silence or static. The `set_no_context` / `set_suppress_blank` flags above mitigate but don't eliminate this. Look for invented "thank you for watching" / "subscribe" phrases — those are training-set ghosts.
 - **Amplitude-based VAD is naive.** A proper VAD model (Silero, WebRTC VAD) handles breaths, lip smacks, and background music far better than RMS thresholding. Swap-in opportunity.
 - **English only.** Picker ships `base.en` and `small.en`. To go multilingual, add a non-`.en` model to the `MODELS` array and remove the `language="en"` constraint in `whisper.rs`.
 - **Models are downloaded, not bundled.** Users need internet on first launch and when switching to a model that's not yet cached. (Trade-off: keeps the installer small.)
@@ -282,20 +318,7 @@ All tunables live in source — Vite hot-reloads the frontend; `cargo` rebuilds 
 
 ## Roadmap 🛣️
 
-Reasonable next steps in roughly increasing effort:
-
-- Apply the hallucination-reduction whisper flags (`set_no_context`, `set_suppress_blank`)
-- Persist active model selection across restarts (`tauri-plugin-store`)
-- Accessibility permission detection + first-run setup UI (with a button that opens the right System Settings pane)
-- Live "interim" transcript display while an utterance is still accumulating
-- Configurable hotkey + settings UI
-- Add `medium.en` and quantized variants to the model picker
-- Word-level timestamps for richer downstream use
-- Persist transcripts to local SQLite with search
-- Replace amplitude VAD with Silero VAD (ONNX, ~2 MB add)
-- Multilingual model support with language auto-detect
-- Convert indicator window to a real NSPanel for stronger focus-stealing guarantees (and to drop the `macos-private-api` dependency, re-enabling Mac App Store path)
-- Packaging: signed `.dmg`, notarization, auto-update channel
+See [ROADMAP.md](ROADMAP.md) for the native iPhone and Mac app, Conversation Mode, the keyboard extension, and Tauri desktop plans.
 
 ## Acknowledgments 🙏
 
